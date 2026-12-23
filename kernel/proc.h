@@ -77,6 +77,10 @@ struct trapframe {
 };
 
 enum procstate { UNUSED, USED, SLEEPING, RUNNABLE, RUNNING, ZOMBIE };
+#define MLFQ_LEVEL_COUNT 3
+#define MLFQ_QUANTUM_Q0 5
+#define MLFQ_QUANTUM_Q1 10
+#define MLFQ_QUANTUM_Q2 15
 enum mlfqlevel {
   MLFQ_Q0 = 0,
   MLFQ_Q1 = 1,

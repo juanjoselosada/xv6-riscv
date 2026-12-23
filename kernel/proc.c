@@ -25,6 +25,105 @@ extern char trampoline[]; // trampoline.S
 // memory model when using p->parent.
 // must be acquired before any p->lock.
 struct spinlock wait_lock;
+#ifdef SCHEDULER_MLFQ
+
+struct mlfq_queue {
+  struct proc *items[NPROC];
+  int head;
+  int tail;
+  int count;
+};
+
+static struct spinlock mlfq_lock;
+static struct mlfq_queue mlfq_queues[MLFQ_LEVEL_COUNT];
+
+static int
+mlfq_quantum(enum mlfqlevel level)
+{
+  switch (level) {
+  case MLFQ_Q0:
+    return MLFQ_QUANTUM_Q0;
+  case MLFQ_Q1:
+    return MLFQ_QUANTUM_Q1;
+  case MLFQ_Q2:
+    return MLFQ_QUANTUM_Q2;
+  default:
+    panic("mlfq level");
+  }
+}
+
+// The caller must hold p->lock.
+static void
+mlfq_enqueue_tail(struct proc *p)
+{
+  struct mlfq_queue *q;
+
+  if (!holding(&p->lock))
+    panic("mlfq tail lock");
+  if (p->mlfq_level < MLFQ_Q0 || p->mlfq_level > MLFQ_Q2)
+    panic("mlfq tail level");
+
+  acquire(&mlfq_lock);
+  q = &mlfq_queues[p->mlfq_level];
+
+  if (q->count == NPROC)
+    panic("mlfq tail full");
+
+  q->items[q->tail] = p;
+  q->tail = (q->tail + 1) % NPROC;
+  q->count++;
+
+  release(&mlfq_lock);
+}
+
+static void
+mlfq_enqueue_front(struct proc *p)
+{
+  struct mlfq_queue *q;
+
+  if (!holding(&p->lock))
+    panic("mlfq front lock");
+  if (p->mlfq_level < MLFQ_Q0 || p->mlfq_level > MLFQ_Q2)
+    panic("mlfq front level");
+
+  acquire(&mlfq_lock);
+  q = &mlfq_queues[p->mlfq_level];
+
+  if (q->count == NPROC)
+    panic("mlfq front full");
+
+  q->head = (q->head + NPROC - 1) % NPROC;
+  q->items[q->head] = p;
+  q->count++;
+
+  release(&mlfq_lock);
+}
+
+static struct proc *
+mlfq_dequeue(void)
+{
+  struct proc *p = 0;
+
+  acquire(&mlfq_lock);
+
+  for (int level = MLFQ_Q0; level <= MLFQ_Q2; level++) {
+    struct mlfq_queue *q = &mlfq_queues[level];
+
+    if (q->count == 0)
+      continue;
+
+    p = q->items[q->head];
+    q->items[q->head] = 0;
+    q->head = (q->head + 1) % NPROC;
+    q->count--;
+    break;
+  }
+
+  release(&mlfq_lock);
+  return p;
+}
+
+#endif
 
 // Allocate a page for each process's kernel stack.
 // Map it high in memory, followed by an invalid
@@ -51,6 +150,14 @@ procinit(void)
 
   initlock(&pid_lock, "nextpid");
   initlock(&wait_lock, "wait_lock");
+#ifdef SCHEDULER_MLFQ
+  initlock(&mlfq_lock, "mlfq");
+  for (int level = MLFQ_Q0; level <= MLFQ_Q2; level++) {
+    mlfq_queues[level].head = 0;
+    mlfq_queues[level].tail = 0;
+    mlfq_queues[level].count = 0;
+  }
+#endif
   for (p = proc; p < &proc[NPROC]; p++) {
     initlock(&p->lock, "proc");
    p->mlfq_level = MLFQ_Q0;
@@ -232,6 +339,9 @@ userinit(void)
   p->cwd = namei("/");
 
   p->state = RUNNABLE;
+#ifdef SCHEDULER_MLFQ
+  mlfq_enqueue_tail(p);
+#endif
 
   release(&p->lock);
 }
@@ -269,12 +379,12 @@ kfork(void)
   struct proc *p = myproc();
 
   // Allocate process.
-  if ((np = allocproc()) == 0) {
+  if((np = allocproc()) == 0){
     return -1;
   }
 
   // Copy user memory from parent to child.
-  if (uvmcopy(p->pagetable, np->pagetable, p->sz) < 0) {
+  if(uvmcopy(p->pagetable, np->pagetable, p->sz) < 0){
     freeproc(np);
     release(&np->lock);
     return -1;
@@ -288,8 +398,8 @@ kfork(void)
   np->trapframe->a0 = 0;
 
   // increment reference counts on open file descriptors.
-  for (i = 0; i < NOFILE; i++)
-    if (p->ofile[i])
+  for(i = 0; i < NOFILE; i++)
+    if(p->ofile[i])
       np->ofile[i] = filedup(p->ofile[i]);
   np->cwd = idup(p->cwd);
 
@@ -305,6 +415,9 @@ kfork(void)
 
   acquire(&np->lock);
   np->state = RUNNABLE;
+#ifdef SCHEDULER_MLFQ
+  mlfq_enqueue_tail(np);
+#endif
   release(&np->lock);
 
   return pid;
@@ -439,37 +552,49 @@ scheduler(void)
 
   c->proc = 0;
   for (;;) {
-    // The most recent process to run may have had interrupts
-    // turned off; enable them to avoid a deadlock if all
-    // processes are waiting. Then turn them back off
-    // to avoid a possible race between an interrupt
-    // and wfi.
     intr_on();
     intr_off();
 
     int found = 0;
+
+#ifdef SCHEDULER_MLFQ
+    p = mlfq_dequeue();
+
+    if (p != 0) {
+      acquire(&p->lock);
+
+      if (p->state != RUNNABLE)
+        panic("mlfq not runnable");
+
+      p->state = RUNNING;
+      c->proc = p;
+      swtch(&c->context, &p->context);
+
+      mycpu()->intena = 0;
+
+      c->proc = 0;
+      found = 1;
+
+      release(&p->lock);
+    }
+#else
     for (p = proc; p < &proc[NPROC]; p++) {
       acquire(&p->lock);
       if (p->state == RUNNABLE) {
-        // Switch to chosen process.  It is the process's job
-        // to release its lock and then reacquire it
-        // before jumping back to us.
         p->state = RUNNING;
         c->proc = p;
         swtch(&c->context, &p->context);
 
-        // Don't re-enable interrupts on release.
         mycpu()->intena = 0;
 
-        // Process is done running for now.
-        // It should have changed its p->state before coming back.
         c->proc = 0;
         found = 1;
       }
       release(&p->lock);
     }
+#endif
+
     if (found == 0) {
-      // nothing to run; stop running on this core until an interrupt.
       asm volatile("wfi");
     }
   }
@@ -507,11 +632,45 @@ void
 yield(void)
 {
   struct proc *p = myproc();
+
   acquire(&p->lock);
   p->state = RUNNABLE;
+#ifdef SCHEDULER_MLFQ
+  mlfq_enqueue_tail(p);
+#endif
   sched();
   release(&p->lock);
 }
+
+#ifdef SCHEDULER_MLFQ
+void
+yield_tick(void)
+{
+  struct proc *p = myproc();
+  int quantum;
+
+  acquire(&p->lock);
+
+  quantum = mlfq_quantum(p->mlfq_level);
+  p->mlfq_ticks_used++;
+  p->state = RUNNABLE;
+
+  if (p->mlfq_ticks_used >= quantum) {
+    if (p->mlfq_level == MLFQ_Q0)
+      p->mlfq_level = MLFQ_Q1;
+    else if (p->mlfq_level == MLFQ_Q1)
+      p->mlfq_level = MLFQ_Q2;
+
+    p->mlfq_ticks_used = 0;
+    mlfq_enqueue_tail(p);
+  } else {
+    mlfq_enqueue_front(p);
+  }
+
+  sched();
+  release(&p->lock);
+}
+#endif
 
 // A fork child's very first scheduling by scheduler()
 // will swtch to forkret.
@@ -594,6 +753,9 @@ wakeup(void *chan)
       // go to sleep, also set it back to RUNNING.
       if (p->state == SLEEPING) {
         p->state = RUNNABLE;
+      #ifdef SCHEDULER_MLFQ
+      mlfq_enqueue_tail(p);
+      #endif
       }
     }
     release(&p->lock);
@@ -618,6 +780,9 @@ kkill(int pid)
       if (p->state == SLEEPING) {
         // Wake process from sleep().
         p->state = RUNNABLE;
+#ifdef SCHEDULER_MLFQ
+    mlfq_enqueue_tail(p);
+#endif
       }
       release(&p->lock);
       return 0;
