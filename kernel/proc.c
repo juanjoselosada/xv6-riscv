@@ -53,6 +53,8 @@ procinit(void)
   initlock(&wait_lock, "wait_lock");
   for (p = proc; p < &proc[NPROC]; p++) {
     initlock(&p->lock, "proc");
+   p->mlfq_level = MLFQ_Q0;
+   p->mlfq_ticks_used = 0;
     p->state = UNUSED;
     p->kstack = KSTACK((int)(p - proc));
   }
@@ -124,6 +126,8 @@ allocproc(void)
 found:
   p->pid = allocpid();
   p->state = USED;
+  p->mlfq_level = MLFQ_Q0;
+  p->mlfq_ticks_used = 0; 
 
   // Allocate a trapframe page.
   if ((p->trapframe = (struct trapframe *)kalloc()) == 0) {
@@ -167,6 +171,8 @@ freeproc(struct proc *p)
   p->chan = 0;
   p->killed = 0;
   p->xstate = 0;
+  p->mlfq_level = MLFQ_Q0;
+  p->mlfq_ticks_used = 0;
   p->state = UNUSED;
 }
 

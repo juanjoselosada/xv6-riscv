@@ -77,6 +77,11 @@ struct trapframe {
 };
 
 enum procstate { UNUSED, USED, SLEEPING, RUNNABLE, RUNNING, ZOMBIE };
+enum mlfqlevel {
+  MLFQ_Q0 = 0,
+  MLFQ_Q1 = 1,
+  MLFQ_Q2 = 2,
+};
 
 // Per-process state
 struct proc {
@@ -88,10 +93,11 @@ struct proc {
   int killed;           // If non-zero, have been killed
   int xstate;           // Exit status to be returned to parent's wait
   int pid;              // Process ID
+  enum mlfqlevel mlfq_level;
+  int mlfq_ticks_used;
 
   // wait_lock must be held when using this:
   struct proc *parent; // Parent process
-
   // these are private to the process, so p->lock need not be held.
   uint64 kstack;               // Virtual address of kernel stack
   uint64 sz;                   // Size of process memory (bytes)
