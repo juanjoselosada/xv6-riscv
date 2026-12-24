@@ -37,6 +37,9 @@ struct mlfq_queue {
 static struct spinlock mlfq_lock;
 static struct mlfq_queue mlfq_queues[MLFQ_LEVEL_COUNT];
 
+// Protected by mlfq_lock. Prevents applying the same global boost twice.
+static uint mlfq_last_boost_tick;
+
 static int
 mlfq_quantum(enum mlfqlevel level)
 {
@@ -123,6 +126,68 @@ mlfq_dequeue(void)
   return p;
 }
 
+// clockintr() has already counted this tick. Call with no process lock held.
+static int
+mlfq_boost_due(void)
+{
+  uint now;
+  int due = 0;
+
+  acquire(&tickslock);
+  now = ticks;
+  release(&tickslock);
+
+  if (now == 0 || now % MLFQ_BOOST_INTERVAL != 0)
+    return 0;
+
+  acquire(&mlfq_lock);
+  if (mlfq_last_boost_tick != now) {
+    mlfq_last_boost_tick = now;
+    due = 1;
+  }
+  release(&mlfq_lock);
+  return due;
+}
+
+// Move every queued RUNNABLE process to Q0, keeping Q0, then Q1, then Q2.
+// The running process is not in these queues.
+static void
+mlfq_boost_ready_processes(void)
+{
+  struct proc *ready[NPROC];
+  struct proc *qproc;
+  int n = 0;
+
+  acquire(&mlfq_lock);
+  for (int level = MLFQ_Q0; level <= MLFQ_Q2; level++) {
+    struct mlfq_queue *q = &mlfq_queues[level];
+
+    while (q->count > 0) {
+      qproc = q->items[q->head];
+      q->items[q->head] = 0;
+      q->head = (q->head + 1) % NPROC;
+      q->count--;
+      if (n >= NPROC)
+        panic("mlfq boost full");
+      ready[n++] = qproc;
+    }
+    q->head = 0;
+    q->tail = 0;
+  }
+  release(&mlfq_lock);
+
+  for (int i = 0; i < n; i++) {
+    qproc = ready[i];
+    acquire(&qproc->lock);
+    if (qproc->state == RUNNABLE) {
+      qproc->mlfq_level = MLFQ_Q0;
+      qproc->mlfq_ticks_used = 0;
+      mlfq_enqueue_tail(qproc);
+    }
+    release(&qproc->lock);
+  }
+}
+
 #endif
 
 // Allocate a page for each process's kernel stack.
@@ -160,8 +225,8 @@ procinit(void)
 #endif
   for (p = proc; p < &proc[NPROC]; p++) {
     initlock(&p->lock, "proc");
-   p->mlfq_level = MLFQ_Q0;
-   p->mlfq_ticks_used = 0;
+    p->mlfq_level = MLFQ_Q0;
+    p->mlfq_ticks_used = 0;
     p->state = UNUSED;
     p->kstack = KSTACK((int)(p - proc));
   }
@@ -234,7 +299,7 @@ found:
   p->pid = allocpid();
   p->state = USED;
   p->mlfq_level = MLFQ_Q0;
-  p->mlfq_ticks_used = 0; 
+  p->mlfq_ticks_used = 0;
 
   // Allocate a trapframe page.
   if ((p->trapframe = (struct trapframe *)kalloc()) == 0) {
@@ -648,23 +713,34 @@ yield_tick(void)
 {
   struct proc *p = myproc();
   int quantum;
+  int boost;
+
+  boost = mlfq_boost_due();
 
   acquire(&p->lock);
 
-  quantum = mlfq_quantum(p->mlfq_level);
   p->mlfq_ticks_used++;
   p->state = RUNNABLE;
 
-  if (p->mlfq_ticks_used >= quantum) {
-    if (p->mlfq_level == MLFQ_Q0)
-      p->mlfq_level = MLFQ_Q1;
-    else if (p->mlfq_level == MLFQ_Q1)
-      p->mlfq_level = MLFQ_Q2;
-
+  if (boost) {
+    mlfq_boost_ready_processes();
+    p->mlfq_level = MLFQ_Q0;
     p->mlfq_ticks_used = 0;
     mlfq_enqueue_tail(p);
   } else {
-    mlfq_enqueue_front(p);
+    quantum = mlfq_quantum(p->mlfq_level);
+
+    if (p->mlfq_ticks_used >= quantum) {
+      if (p->mlfq_level == MLFQ_Q0)
+        p->mlfq_level = MLFQ_Q1;
+      else if (p->mlfq_level == MLFQ_Q1)
+        p->mlfq_level = MLFQ_Q2;
+
+      p->mlfq_ticks_used = 0;
+      mlfq_enqueue_tail(p);
+    } else {
+      mlfq_enqueue_front(p);
+    }
   }
 
   sched();
@@ -753,9 +829,9 @@ wakeup(void *chan)
       // go to sleep, also set it back to RUNNING.
       if (p->state == SLEEPING) {
         p->state = RUNNABLE;
-      #ifdef SCHEDULER_MLFQ
-      mlfq_enqueue_tail(p);
-      #endif
+#ifdef SCHEDULER_MLFQ
+        mlfq_enqueue_tail(p);
+#endif
       }
     }
     release(&p->lock);
@@ -781,7 +857,7 @@ kkill(int pid)
         // Wake process from sleep().
         p->state = RUNNABLE;
 #ifdef SCHEDULER_MLFQ
-    mlfq_enqueue_tail(p);
+        mlfq_enqueue_tail(p);
 #endif
       }
       release(&p->lock);
