@@ -90,6 +90,15 @@ CFLAGS += -DSCHEDULER_MLFQ=1
 else
 $(error Invalid SCHEDULER '$(SCHEDULER)'; use RR or MLFQ)
 endif
+TRACE ?= 0
+
+ifeq ($(TRACE),1)
+CFLAGS += -DTRACE=1
+else ifeq ($(TRACE),0)
+# TRACE=0 is the default. Creation and termination timestamps stay enabled.
+else
+$(error TRACE must be 0 or 1; got '$(TRACE)')
+endif
 
 # Disable PIE when possible (for Ubuntu 16.10 toolchain)
 ifneq ($(shell $(CC) -dumpspecs 2>/dev/null | grep -e '[^f]no-pie'),)
