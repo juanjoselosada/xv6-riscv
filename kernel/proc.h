@@ -100,6 +100,8 @@ struct proc {
   int pid;              // Process ID
   enum mlfqlevel mlfq_level;
   int mlfq_ticks_used;
+  uint t_creacion;
+  uint t_terminacion;
 
   // wait_lock must be held when using this:
   struct proc *parent; // Parent process
