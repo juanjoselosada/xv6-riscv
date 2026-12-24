@@ -2,6 +2,8 @@
 #include "param.h"
 #include "memlayout.h"
 #include "riscv.h"
+#include "spinlock.h"
+#include "proc.h"
 #include "defs.h"
 
 volatile static int started = 0;
@@ -15,6 +17,13 @@ main()
     printkinit();
     printk("\n");
     printk("xv6 kernel is booting\n");
+#ifdef SCHEDULER_MLFQ
+    printk("scheduler: MLFQ levels=%d quantums=%d/%d/%d boost=%d ticks\n",
+           MLFQ_LEVEL_COUNT, MLFQ_QUANTUM_Q0, MLFQ_QUANTUM_Q1,
+           MLFQ_QUANTUM_Q2, MLFQ_BOOST_INTERVAL);
+#else
+    printk("scheduler: RR\n");
+#endif
     printk("\n");
     kinit();            // physical page allocator
     kvminit();          // create kernel page table
